@@ -58,14 +58,13 @@ def anderson_solver(func, x0,
 
     alternative_mode = 'rel' if stop_mode == 'abs' else 'abs'
     
+    if m < 1:
+        raise ValueError("Anderson history size m must be positive.")
+
     # Initialize tensors to store past values and their images under the fixed-point function
     X = torch.zeros(bsz, m, dim, dtype=x0.dtype, device=x0.device)
     F = torch.zeros(bsz, m, dim, dtype=x0.dtype, device=x0.device)
 
-    # Initialize the first two values for X and F
-    X[:,0], F[:,0] = x0_flat, f(x0_flat)
-    X[:,1], F[:,1] = F[:,0], f(F[:,0])
-    
     # Initialize tensors for the Anderson mixing process
     H = torch.zeros(bsz, m+1, m+1, dtype=x0.dtype, device=x0.device)
     H[:,0,1:] = H[:,1:,0] = 1
@@ -77,24 +76,33 @@ def anderson_solver(func, x0,
 
     indexing_list = []
 
-    for k in range(2, max_iter):
-        # Apply the Anderson mixing process to compute a new estimate
-        n = min(k, m)
-        G = F[:,:n]-X[:,:n]
-        H[:,1:n+1,1:n+1] = torch.bmm(G,G.transpose(1,2)) + lam*torch.eye(n, dtype=x0.dtype, device=x0.device)[None]
-        alpha = torch.linalg.solve(H[:,:n+1,:n+1], y[:,:n+1])[:, 1:n+1, 0]
+    for k in range(max_iter):
+        # The two initial fixed-point steps also consume evaluations. Include
+        # them in stopping, best-state selection and trajectory sampling.
+        slot = k % m
+        if k < 2:
+            x = x0_flat if k == 0 else F[:, 0]
+            X[:, slot] = x
+        else:
+            n = min(k, m)
+            G = F[:, :n] - X[:, :n]
+            H[:, 1:n+1, 1:n+1] = torch.bmm(G, G.transpose(1, 2)) + lam * torch.eye(
+                    n, dtype=x0.dtype, device=x0.device)[None]
+            alpha = torch.linalg.solve(H[:, :n+1, :n+1], y[:, :n+1])[:, 1:n+1, 0]
 
-        X[:,k%m] = tau * (alpha[:,None] @ F[:,:n])[:,0] + (1-tau) * (alpha[:,None] @ X[:,:n])[:,0]
-        F[:,k%m] = f(X[:,k%m])
-        
+            X[:, slot] = (tau * (alpha[:, None] @ F[:, :n])[:, 0] +
+                          (1 - tau) * (alpha[:, None] @ X[:, :n])[:, 0])
+            x = X[:, slot]
+        F[:, slot] = f(x)
+
         # Calculate the absolute and relative differences
-        gx = F[:,k%m] - X[:,k%m]
+        gx = F[:, slot] - X[:, slot]
         abs_diff = gx.norm(dim=1)
-        rel_diff = abs_diff / (F[:,k%m].norm(dim=1) + 1e-9)
+        rel_diff = abs_diff / (F[:, slot].norm(dim=1) + 1e-9)
 
         # Update the state based on the new estimate
         lowest_xest = update_state(
-                lowest_xest, F[:,k%m].view_as(x0), k+1,
+                lowest_xest, F[:, slot].view_as(x0), k+1,
                 stop_mode, abs_diff, rel_diff, 
                 trace_dict, lowest_dict, lowest_step_dict, return_final
                 )
